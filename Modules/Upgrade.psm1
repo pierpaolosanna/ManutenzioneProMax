@@ -918,6 +918,124 @@ function Update-EdgeBrowser {
     Flush-LogBuffer; Pump-UI
 }
 
+
+# ================================================================
+# Helper: esecuzione asincrona del comando 'store'
+# ================================================================
+function Read-StoreOutputFile {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return @() }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -eq 0) { return @() }
+
+        try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }
+
+        $candidates = @()
+        try { $candidates += [System.Text.Encoding]::UTF8 } catch { }
+        try { $candidates += [System.Text.Encoding]::GetEncoding(850) } catch { }
+        try { $candidates += [System.Text.Encoding]::GetEncoding(437) } catch { }
+        try { $candidates += [System.Text.Encoding]::GetEncoding(1252) } catch { }
+
+        foreach ($enc in $candidates) {
+            try {
+                $text = $enc.GetString($bytes)
+                if ($text -match 'Updates|Checking|Started|Microsoft|Publisher|Version|No updates|nessun aggiornamento') {
+                    return ($text -split "`r?`n")
+                }
+            } catch { }
+        }
+
+        return ([System.Text.Encoding]::UTF8.GetString($bytes) -split "`r?`n")
+    }
+    catch { return @() }
+}
+
+function Invoke-StoreCliAsync {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Arguments,
+        [int]$TimeoutSeconds = 180,
+        [int]$HeartbeatSeconds = 30
+    )
+
+    $tempOut = Join-Path $env:TEMP "store_out_$([guid]::NewGuid().ToString('N')).txt"
+    $tempErr = Join-Path $env:TEMP "store_err_$([guid]::NewGuid().ToString('N')).txt"
+    $proc = $null
+
+    try {
+        $storeCmd = Get-Command store -ErrorAction Stop
+        $psExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+
+        switch ($storeCmd.CommandType) {
+            'Application' {
+                $proc = Start-Process -FilePath $storeCmd.Source -ArgumentList $Arguments -NoNewWindow -PassThru `
+                    -RedirectStandardOutput $tempOut -RedirectStandardError $tempErr -ErrorAction Stop
+            }
+            'ExternalScript' {
+                $proc = Start-Process -FilePath $psExe `
+                    -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$($storeCmd.Source)`" $Arguments" `
+                    -NoNewWindow -PassThru -RedirectStandardOutput $tempOut -RedirectStandardError $tempErr -ErrorAction Stop
+            }
+            default {
+                Log "[i] Comando 'store' non è un eseguibile ($($storeCmd.CommandType)); esecuzione sincrona."
+                Flush-LogBuffer; Pump-UI
+                $out = @()
+                try {
+                    $out = @(Invoke-Expression "& store $Arguments" 2>&1 | ForEach-Object { [string]$_ })
+                } catch {
+                    $out = @("Errore: $($_.Exception.Message)")
+                }
+                return @{ Output = $out; ExitCode = $LASTEXITCODE; Sync = $true }
+            }
+        }
+
+        $elapsedMs = 0
+        $timeoutMs = $TimeoutSeconds * 1000
+        $heartbeatMs = $HeartbeatSeconds * 1000
+        $lastHeartbeatMs = 0
+
+        while (-not $proc.HasExited) {
+            if (Test-Cancel) {
+                try { $proc.Kill() } catch { }
+                return @{ Output = @(); ExitCode = -1; Cancelled = $true }
+            }
+            if ($elapsedMs -ge $timeoutMs) {
+                try { $proc.Kill() } catch { }
+                return @{ Output = @(); ExitCode = -2; TimedOut = $true }
+            }
+
+            Start-Sleep -Milliseconds 300
+            $elapsedMs += 300
+            Pump-UI
+
+            if (($elapsedMs - $lastHeartbeatMs) -ge $heartbeatMs) {
+                $lastHeartbeatMs = $elapsedMs
+                $sec = [Math]::Round($elapsedMs / 1000)
+                Log "[...] Comando Store in esecuzione da ${sec}s..."
+                Flush-LogBuffer
+                Pump-UI
+            }
+        }
+
+        $output = @()
+        if (Test-Path $tempOut) { $output = @(Read-StoreOutputFile -Path $tempOut) }
+        if (Test-Path $tempErr) {
+            $errLines = @(Read-StoreOutputFile -Path $tempErr | Where-Object { $_.Trim() })
+            if ($errLines.Count -gt 0) { $output += $errLines }
+        }
+
+        return @{ Output = $output; ExitCode = $proc.ExitCode }
+    }
+    catch {
+        return @{ Output = @("Errore: $($_.Exception.Message)"); ExitCode = -99 }
+    }
+    finally {
+        Remove-Item $tempOut -Force -ErrorAction SilentlyContinue
+        Remove-Item $tempErr -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Do-StoreUpdate {
     if (Test-Cancel) { return }
 
@@ -941,8 +1059,6 @@ function Do-StoreUpdate {
         return
     }
 
-    # Interpreta il numero di aggiornamenti dalla tabella testuale della CLI.
-    # Non dipende dai nomi delle app: ogni PC può avere un parco app diverso.
     $getUpdateCount = {
         param([object[]]$Lines)
 
@@ -955,8 +1071,8 @@ function Do-StoreUpdate {
         $count = 0
         foreach ($lineObject in $Lines) {
             $line = [string]$lineObject
-            if ($line -match '│') {
-                $cells = $line -split '│'
+            if ($line -match '[│|]') {
+                $cells = $line -split '[│|]'
                 if ($cells.Count -ge 3) {
                     $firstCell = $cells[1].Trim()
                     if ($firstCell -eq 'Name') { $hasTable = $true; continue }
@@ -985,7 +1101,7 @@ function Do-StoreUpdate {
 
     $initialCount = 0
     $lastRemaining = -1
-    $pollIntervalSeconds = 20
+    $pollIntervalSeconds = 30
     $maxWaitSeconds = 1800
     $elapsedSeconds = 0
     $completed = $false
@@ -1002,93 +1118,115 @@ function Do-StoreUpdate {
         Flush-LogBuffer
         Pump-UI
 
-        # Avvia una sola volta l'installazione di tutti gli aggiornamenti rilevati.
-        $applyOutput = @(& store updates --apply 2>&1)
-        $applyExitCode = $LASTEXITCODE
+        # --- Avvio installazione (asincrono) ---
+        $applyResult = Invoke-StoreCliAsync -Arguments "updates --apply" -TimeoutSeconds 300
 
-        foreach ($line in $applyOutput) {
-            if ($null -ne $line) {
-                Log ([string]$line)
-                Pump-UI
-            }
+        if ($applyResult.Cancelled) {
+            $cancelled = $true
         }
-
-        if ($applyExitCode -ne 0) {
-            Log "[X] La CLI ha restituito il codice $applyExitCode durante l'avvio."
-            Update-Status "[!] Errore avvio aggiornamenti Store" $warningColor
+        elseif ($applyResult.TimedOut) {
+            Log "[X] Timeout durante l'avvio degli aggiornamenti."
+            Update-Status "[!] Timeout avvio Store" $warningColor
             $monitorError = $true
         }
         else {
-            $initialSnapshot = & $getUpdateCount $applyOutput
-            if ($initialSnapshot.Known) {
-                $initialCount = [int]$initialSnapshot.Count
+            foreach ($line in $applyResult.Output) {
+                if ($null -ne $line -and ([string]$line).Trim()) {
+                    Log ([string]$line)
+                    Pump-UI
+                }
             }
 
-            if ($initialCount -le 0) {
-                Log "[OK] Nessun aggiornamento da installare, oppure nessun aggiornamento segnalato dalla CLI."
-                $completed = $true
+            if ($applyResult.ExitCode -ne 0) {
+                Log "[X] La CLI ha restituito il codice $($applyResult.ExitCode) durante l'avvio."
+                Update-Status "[!] Errore avvio aggiornamenti Store" $warningColor
+                $monitorError = $true
             }
             else {
-                Log ""
-                Log "[OK] Installazione avviata per $initialCount aggiornamenti."
-                Log "[i] Monitoraggio ogni $pollIntervalSeconds secondi; attesa massima 30 minuti."
-                Log "[i] L'avanzamento indica gli aggiornamenti non più segnalati dalla CLI, non la percentuale di download."
-                Flush-LogBuffer
-                Pump-UI
+                $initialSnapshot = & $getUpdateCount $applyResult.Output
+                if ($initialSnapshot.Known) {
+                    $initialCount = [int]$initialSnapshot.Count
+                }
 
-                $lastRemaining = $initialCount
-                while ($elapsedSeconds -lt $maxWaitSeconds) {
-                    # Mantiene reattiva la GUI e permette di annullare il processo.
-                    for ($second = 0; $second -lt $pollIntervalSeconds; $second++) {
-                        if (Test-Cancel) {
+                if ($initialCount -le 0) {
+                    Log "[OK] Nessun aggiornamento da installare, oppure nessun aggiornamento segnalato dalla CLI."
+                    $completed = $true
+                }
+                else {
+                    Log ""
+                    Log "[OK] Installazione avviata per $initialCount aggiornamenti."
+                    Log "[i] Monitoraggio ogni $pollIntervalSeconds secondi; attesa massima 30 minuti."
+                    Log "[i] L'avanzamento indica gli aggiornamenti non più segnalati dalla CLI, non la percentuale di download."
+                    Flush-LogBuffer
+                    Pump-UI
+
+                    $lastRemaining = $initialCount
+                    while ($elapsedSeconds -lt $maxWaitSeconds) {
+                        for ($second = 0; $second -lt $pollIntervalSeconds; $second++) {
+                            if (Test-Cancel) {
+                                $cancelled = $true
+                                break
+                            }
+                            $remainingWait = $pollIntervalSeconds - $second
+                            Update-Status "[...] Store: prossimo controllo tra ${remainingWait}s" $fgColor
+                            Pump-UI
+                            Start-Sleep -Seconds 1
+                        }
+                        if ($cancelled) { break }
+                        $elapsedSeconds += $pollIntervalSeconds
+
+                        Log "[...] Verifica aggiornamenti residui..."
+                        Flush-LogBuffer
+                        Pump-UI
+
+                        # --- Verifica (asincrona) ---
+                        $checkResult = Invoke-StoreCliAsync -Arguments "updates" -TimeoutSeconds 120
+
+                        if ($checkResult.Cancelled) {
                             $cancelled = $true
                             break
                         }
-                        Start-Sleep -Seconds 1
-                        Pump-UI
-                    }
-                    if ($cancelled) { break }
-                    $elapsedSeconds += $pollIntervalSeconds
+                        if ($checkResult.TimedOut) {
+                            Log "[!] Timeout durante la verifica; riprovo al prossimo controllo."
+                            continue
+                        }
 
-                    Log "[...] Verifica aggiornamenti residui..."
-                    Flush-LogBuffer
-                    Pump-UI
+                        $checkOutput = $checkResult.Output
+                        $checkExitCode = $checkResult.ExitCode
+                        $snapshot = & $getUpdateCount $checkOutput
 
-                    $checkOutput = @(& store updates 2>&1)
-                    $checkExitCode = $LASTEXITCODE
-                    $snapshot = & $getUpdateCount $checkOutput
+                        if ($checkExitCode -ne 0 -or -not $snapshot.Known) {
+                            Log "[!] Verifica temporaneamente non disponibile; riprovo al prossimo controllo."
+                            Update-Status "[...] Verifica Store in corso" $fgColor
+                            Flush-LogBuffer
+                            Pump-UI
+                            continue
+                        }
 
-                    if ($checkExitCode -ne 0 -or -not $snapshot.Known) {
-                        Log "[!] Verifica temporaneamente non disponibile; riprovo al prossimo controllo."
-                        Update-Status "[...] Verifica Store in corso" $fgColor
+                        $remaining = [int]$snapshot.Count
+                        $completedCount = [Math]::Max(0, $initialCount - $remaining)
+                        $percent = [int][Math]::Round(($completedCount / [double]$initialCount) * 100)
+                        $percent = [Math]::Min(100, [Math]::Max(0, $percent))
+
+                        if ($remaining -lt $lastRemaining) {
+                            Log "[OK] Aggiornamenti non più segnalati: $completedCount di $initialCount."
+                            Log "[...] Aggiornamenti ancora disponibili: $remaining."
+                            $lastRemaining = $remaining
+                        }
+                        else {
+                            Log "[i] Stato invariato: $remaining aggiornamenti ancora segnalati dalla CLI."
+                        }
+
+                        Log "[AVANZAMENTO VERIFICATO] $completedCount/$initialCount ($percent%)."
+                        Set-StepProgress $percent 30 40
+                        Update-Status "[...] Store: $completedCount/$initialCount verificati" $fgColor
                         Flush-LogBuffer
                         Pump-UI
-                        continue
-                    }
 
-                    $remaining = [int]$snapshot.Count
-                    $completedCount = [Math]::Max(0, $initialCount - $remaining)
-                    $percent = [int][Math]::Round(($completedCount / [double]$initialCount) * 100)
-                    $percent = [Math]::Min(100, [Math]::Max(0, $percent))
-
-                    if ($remaining -lt $lastRemaining) {
-                        Log "[OK] Aggiornamenti non più segnalati: $completedCount di $initialCount."
-                        Log "[...] Aggiornamenti ancora disponibili: $remaining."
-                        $lastRemaining = $remaining
-                    }
-                    else {
-                        Log "[i] Stato invariato: $remaining aggiornamenti ancora segnalati dalla CLI."
-                    }
-
-                    Log "[AVANZAMENTO VERIFICATO] $completedCount/$initialCount ($percent%)."
-                    Set-StepProgress $percent 30 40
-                    Update-Status "[...] Store: $completedCount/$initialCount verificati" $fgColor
-                    Flush-LogBuffer
-                    Pump-UI
-
-                    if ($remaining -eq 0) {
-                        $completed = $true
-                        break
+                        if ($remaining -eq 0) {
+                            $completed = $true
+                            break
+                        }
                     }
                 }
             }
@@ -1144,6 +1282,7 @@ function Do-StoreUpdate {
     Flush-LogBuffer
     Pump-UI
 }
+
 
 function Do-SearchWU {
     if (Test-Cancel) { return }
