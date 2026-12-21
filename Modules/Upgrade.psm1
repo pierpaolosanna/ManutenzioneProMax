@@ -1,6 +1,6 @@
 # ============================================================
 # UPGRADE.psm1 - Gestione aggiornamenti
-# Versione: 1.2.0 - AGGIUNTO SDI DRIVER
+# Versione: 1.3.0 - MONITORAGGIO MICROSOFT STORE
 # ============================================================
 
 function Test-WingetAvailable {
@@ -920,30 +920,229 @@ function Update-EdgeBrowser {
 
 function Do-StoreUpdate {
     if (Test-Cancel) { return }
-    if (-not (Test-WingetAvailable)) { return }
+
+    Log ""
+    Log "==============================================================================================="
+    Log "[>] AGGIORNAMENTO MICROSOFT STORE"
+    Log "==============================================================================================="
+
     Update-Progress 30
-    Update-Status "[...] Store..." $fgColor
-    Flush-LogBuffer; Pump-UI
-    Run-ProcessRealtime "winget" "upgrade --source msstore --all --accept-package-agreements --accept-source-agreements --include-unknown" "Store Update" 30 40
-    
-    if ($global:logBox.Text -match "Non è stato trovato alcun pacchetto installato corrispondente ai criteri di input") {
-        $global:logBox.SuspendLayout()
-        $global:logBox.SelectionStart = $global:logBox.TextLength
-        $global:logBox.SelectionLength = 0
-        $global:logBox.SelectionColor = $successColor
-        $global:logBox.SelectionFont = New-Object System.Drawing.Font("Consolas", 12, [System.Drawing.FontStyle]::Bold)
-        $global:logBox.AppendText("`r`n[SUGGERIMENTO] CLICCA 'CONTROLLA AGGIORNAMENTI DISPONIBILI' NELLO STORE PER VERIFICARE MANUALMENTE.`r`n")
-        $global:logBox.SelectionColor = $global:fgColor
-        $global:logBox.SelectionFont = New-Object System.Drawing.Font("Consolas", 12, [System.Drawing.FontStyle]::Regular)
-        $global:logBox.ResumeLayout()
-        $global:logBox.ScrollToCaret()
+    Update-Status "[...] Microsoft Store..." $fgColor
+    Flush-LogBuffer
+    Pump-UI
+
+    $storeCommand = Get-Command store -ErrorAction SilentlyContinue
+    if (-not $storeCommand) {
+        Log "[X] Microsoft Store CLI non disponibile."
+        Update-Status "[X] Store CLI non trovato" $warningColor
+        Flush-LogBuffer
+        Update-Progress 100
+        Pump-UI
+        return
     }
-    try { Start-Process "ms-windows-store://downloadsandupdates" -WindowStyle Hidden -ErrorAction SilentlyContinue } catch { }
-    Log " [OK] Store in background."
+
+    # Interpreta il numero di aggiornamenti dalla tabella testuale della CLI.
+    # Non dipende dai nomi delle app: ogni PC può avere un parco app diverso.
+    $getUpdateCount = {
+        param([object[]]$Lines)
+
+        $allText = ($Lines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($allText -match '(?i)Updates\s+started\s*\((\d+)\)') {
+            return [pscustomobject]@{ Known = $true; Count = [int]$Matches[1] }
+        }
+
+        $hasTable = $false
+        $count = 0
+        foreach ($lineObject in $Lines) {
+            $line = [string]$lineObject
+            if ($line -match '│') {
+                $cells = $line -split '│'
+                if ($cells.Count -ge 3) {
+                    $firstCell = $cells[1].Trim()
+                    if ($firstCell -eq 'Name') { $hasTable = $true; continue }
+                    if ($firstCell) {
+                        $hasTable = $true
+                        $count++
+                    }
+                }
+            }
+        }
+
+        if ($hasTable) {
+            return [pscustomobject]@{ Known = $true; Count = $count }
+        }
+
+        if ($allText -match '(?i)no updates|no available updates|nessun aggiornamento|non sono disponibili aggiornamenti') {
+            return [pscustomobject]@{ Known = $true; Count = 0 }
+        }
+
+        return [pscustomobject]@{ Known = $false; Count = -1 }
+    }
+
+    $oldConsoleEncoding = [Console]::OutputEncoding
+    $oldOutputEncoding = $OutputEncoding
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    $initialCount = 0
+    $lastRemaining = -1
+    $pollIntervalSeconds = 20
+    $maxWaitSeconds = 1800
+    $elapsedSeconds = 0
+    $completed = $false
+    $cancelled = $false
+    $monitorError = $false
+
+    try {
+        [Console]::OutputEncoding = $utf8
+        $OutputEncoding = $utf8
+
+        Log "[OK] Microsoft Store CLI trovato."
+        Log "[...] Ricerca e avvio installazione aggiornamenti..."
+        Log "[i] Le app vengono rilevate dinamicamente su questo PC."
+        Flush-LogBuffer
+        Pump-UI
+
+        # Avvia una sola volta l'installazione di tutti gli aggiornamenti rilevati.
+        $applyOutput = @(& store updates --apply 2>&1)
+        $applyExitCode = $LASTEXITCODE
+
+        foreach ($line in $applyOutput) {
+            if ($null -ne $line) {
+                Log ([string]$line)
+                Pump-UI
+            }
+        }
+
+        if ($applyExitCode -ne 0) {
+            Log "[X] La CLI ha restituito il codice $applyExitCode durante l'avvio."
+            Update-Status "[!] Errore avvio aggiornamenti Store" $warningColor
+            $monitorError = $true
+        }
+        else {
+            $initialSnapshot = & $getUpdateCount $applyOutput
+            if ($initialSnapshot.Known) {
+                $initialCount = [int]$initialSnapshot.Count
+            }
+
+            if ($initialCount -le 0) {
+                Log "[OK] Nessun aggiornamento da installare, oppure nessun aggiornamento segnalato dalla CLI."
+                $completed = $true
+            }
+            else {
+                Log ""
+                Log "[OK] Installazione avviata per $initialCount aggiornamenti."
+                Log "[i] Monitoraggio ogni $pollIntervalSeconds secondi; attesa massima 30 minuti."
+                Log "[i] L'avanzamento indica gli aggiornamenti non più segnalati dalla CLI, non la percentuale di download."
+                Flush-LogBuffer
+                Pump-UI
+
+                $lastRemaining = $initialCount
+                while ($elapsedSeconds -lt $maxWaitSeconds) {
+                    # Mantiene reattiva la GUI e permette di annullare il processo.
+                    for ($second = 0; $second -lt $pollIntervalSeconds; $second++) {
+                        if (Test-Cancel) {
+                            $cancelled = $true
+                            break
+                        }
+                        Start-Sleep -Seconds 1
+                        Pump-UI
+                    }
+                    if ($cancelled) { break }
+                    $elapsedSeconds += $pollIntervalSeconds
+
+                    Log "[...] Verifica aggiornamenti residui..."
+                    Flush-LogBuffer
+                    Pump-UI
+
+                    $checkOutput = @(& store updates 2>&1)
+                    $checkExitCode = $LASTEXITCODE
+                    $snapshot = & $getUpdateCount $checkOutput
+
+                    if ($checkExitCode -ne 0 -or -not $snapshot.Known) {
+                        Log "[!] Verifica temporaneamente non disponibile; riprovo al prossimo controllo."
+                        Update-Status "[...] Verifica Store in corso" $fgColor
+                        Flush-LogBuffer
+                        Pump-UI
+                        continue
+                    }
+
+                    $remaining = [int]$snapshot.Count
+                    $completedCount = [Math]::Max(0, $initialCount - $remaining)
+                    $percent = [int][Math]::Round(($completedCount / [double]$initialCount) * 100)
+                    $percent = [Math]::Min(100, [Math]::Max(0, $percent))
+
+                    if ($remaining -lt $lastRemaining) {
+                        Log "[OK] Aggiornamenti non più segnalati: $completedCount di $initialCount."
+                        Log "[...] Aggiornamenti ancora disponibili: $remaining."
+                        $lastRemaining = $remaining
+                    }
+                    else {
+                        Log "[i] Stato invariato: $remaining aggiornamenti ancora segnalati dalla CLI."
+                    }
+
+                    Log "[AVANZAMENTO VERIFICATO] $completedCount/$initialCount ($percent%)."
+                    Set-StepProgress $percent 30 40
+                    Update-Status "[...] Store: $completedCount/$initialCount verificati" $fgColor
+                    Flush-LogBuffer
+                    Pump-UI
+
+                    if ($remaining -eq 0) {
+                        $completed = $true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        Log "[X] Errore Microsoft Store: $($_.Exception.Message)"
+        Update-Status "[X] Errore Store" $warningColor
+        $monitorError = $true
+    }
+    finally {
+        try {
+            [Console]::OutputEncoding = $oldConsoleEncoding
+            $OutputEncoding = $oldOutputEncoding
+        }
+        catch { }
+    }
+
+    Log ""
+    Log "==============================================================================================="
+    Log "[>] RIEPILOGO MICROSOFT STORE"
+    Log "==============================================================================================="
+
+    if ($cancelled) {
+        Log "[!] Monitoraggio interrotto su richiesta. Le installazioni già avviate potrebbero continuare in background."
+        Update-Status "[!] Monitoraggio Store interrotto" $warningColor
+    }
+    elseif ($completed -and -not $monitorError) {
+        if ($initialCount -gt 0) {
+            Log "[OK] La CLI non segnala più aggiornamenti disponibili."
+            Log "[OK] Aggiornamenti non più segnalati come disponibili: $initialCount/$initialCount."
+        }
+        else {
+            Log "[OK] Nessun aggiornamento residuo segnalato."
+        }
+        Update-Status "[OK] Store - nessun residuo segnalato" $successColor
+    }
+    elseif ($monitorError) {
+        Log "[!] Impossibile confermare il completamento di tutti gli aggiornamenti."
+        Update-Status "[!] Store - esito non verificato" $warningColor
+    }
+    else {
+        $remainingAtEnd = if ($lastRemaining -ge 0) { $lastRemaining } else { $initialCount }
+        Log "[!] Tempo massimo di monitoraggio raggiunto ($([Math]::Round($maxWaitSeconds / 60)) minuti)."
+        Log "[!] Aggiornamenti ancora segnalati: $remainingAtEnd."
+        Log "[i] Le installazioni possono continuare in background."
+        Update-Status "[!] Store - aggiornamenti ancora in corso" $warningColor
+    }
+
+    Log "==============================================================================================="
     Set-StepProgress 100 30 40
     Update-Progress 100
-    Update-Status "[OK] Store" $successColor
-    Flush-LogBuffer; Pump-UI
+    Flush-LogBuffer
+    Pump-UI
 }
 
 function Do-SearchWU {
