@@ -870,54 +870,235 @@ function Get-ChocolateyOutdated {
     return ,@($rawOutput | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Name -contains 'Name' -and $_.PSObject.Properties.Name -contains 'Current' -and $_.PSObject.Properties.Name -contains 'Latest' })
 }
 
-
-
 function Update-EdgeBrowser {
     if (Test-Cancel) { return }
-    if (-not (Test-WingetAvailable)) { return }
-    
+
     Log ""
     Log "==============================================================================================="
     Log "[>] AGGIORNAMENTO EDGE"
     Log "==============================================================================================="
-    Update-Status "[...] Edge..." $fgColor
+    Update-Progress 10
+    Update-Status "[...] Verifica versione Edge..." $fgColor
     Flush-LogBuffer; Pump-UI
-    
-    $verBefore = $null
-    @("$env:ProgramFiles (x86)\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | ForEach-Object {
-        if (-not $verBefore -and (Test-Path $_)) { $verBefore = (Get-Item $_).VersionInfo.FileVersion }
+
+    # Helper: legge la versione installata di Edge dalla cartella versionata
+    $getEdgeVersion = {
+        $dirs = @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application",
+            "$env:ProgramFiles\Microsoft\Edge\Application"
+        )
+        foreach ($dir in $dirs) {
+            if (Test-Path $dir) {
+                $v = Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                     Sort-Object { [version]$_.Name } -Descending |
+                     Select-Object -First 1 -ExpandProperty Name
+                if ($v) { return $v }
+            }
+        }
+        return $null
     }
-    
-    if ($verBefore) {
-        Log "[i] Versione: $verBefore"
-    } else {
-        Log "[!] Edge non trovato"
-        Log "==============================================================================================="
-        Log ""
-        Update-Status "[OK] Edge" $successColor
+
+    $verInstalled = & $getEdgeVersion
+    if (-not $verInstalled) {
+        Log "[!] Edge non trovato sul sistema."
+        Update-Progress 100
+        Update-Status "[!] Edge non trovato" $warningColor
         Flush-LogBuffer; Pump-UI
         return
     }
-    
-    winget upgrade "Microsoft.Edge" --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
-    
-    $verAfter = $null
-    @("$env:ProgramFiles (x86)\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | ForEach-Object {
-        if (-not $verAfter -and (Test-Path $_)) { $verAfter = (Get-Item $_).VersionInfo.FileVersion }
+
+    Log "[i] Versione installata: $verInstalled"
+
+    # 1. PRE-VERIFICA: confronta con l'ultima versione disponibile ufficiale
+    $latestRelease = $null
+    $latestVer = $null
+    $latestMsiUrl = $null
+
+    try {
+        Log "[...] Controllo ultima versione disponibile..."
+        Flush-LogBuffer; Pump-UI
+
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "x64" }
+        $api = Invoke-RestMethod -Uri "https://edgeupdates.microsoft.com/api/products?view=enterprise" -TimeoutSec 20
+        $stable = $api | Where-Object { $_.Product -eq "Stable" } | Select-Object -First 1
+        $latestRelease = $stable.Releases |
+                         Where-Object { $_.Platform -eq "Windows" -and $_.Architecture -eq $arch } |
+                         Select-Object -First 1
+
+        if ($latestRelease) {
+            $latestVer = $latestRelease.ProductVersion
+            $msiArtifact = $latestRelease.Artifacts | Where-Object { $_.ArtifactName -eq "msi" } | Select-Object -First 1
+            if ($msiArtifact) { $latestMsiUrl = $msiArtifact.Location }
+        }
+    } catch {
+        Log "[!] Impossibile interrogare l'API Microsoft: $($_.Exception.Message)"
     }
-    
-    if ($verBefore -eq $verAfter) {
-        Log "[OK] Già aggiornato"
+
+    if ($latestVer) {
+        Log "[i] Ultima versione disponibile: $latestVer"
+
+        if ([version]$verInstalled -ge [version]$latestVer) {
+            Log "[OK] Edge è già aggiornato all'ultima versione ($verInstalled)."
+            Log "==============================================================================================="
+            Log ""
+            Update-Progress 100
+            Update-Status "[OK] Edge già aggiornato" $successColor
+            Flush-LogBuffer; Pump-UI
+            return
+        }
+
+        Log "[!] Aggiornamento disponibile: $verInstalled → $latestVer"
     } else {
-        Log "[OK] Aggiornato: $verBefore → $verAfter"
+        Log "[!] Versione più recente non determinata; procedo con tentativo di aggiornamento."
     }
-    
+    Flush-LogBuffer; Pump-UI
+
+    # Da qui in poi l'aggiornamento serve davvero.
+    # 2. Chiudi processi Edge
+    Log "[...] Chiusura processi Edge..."
+    Flush-LogBuffer; Pump-UI
+    try {
+        Get-Process -Name "msedge", "MicrosoftEdgeUpdate" -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    } catch { }
+
+    $updated = $false
+    $verAfter = $verInstalled
+    $targetVer = if ($latestVer) { [version]$latestVer } else { $null }
+
+    # Helper per verificare se siamo arrivati alla versione target
+    $checkUpdated = {
+        param([string]$Before, $Target)
+        $now = & $getEdgeVersion
+        if (-not $now) { return $false }
+        if ($Target) {
+            return ([version]$now -ge $Target)
+        }
+        return ($now -ne $Before)
+    }
+
+    # 3. Tentativo 1: MicrosoftEdgeUpdate.exe con polling
+    Log "[1/3] Aggiornatore nativo MicrosoftEdgeUpdate..."
+    Flush-LogBuffer; Pump-UI
+    $edgeUpdater = "${env:ProgramFiles(x86)}\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe"
+
+    if (Test-Path $edgeUpdater) {
+        try {
+            $args = "/silent /install appguid={56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}&appname=Microsoft%20Edge&needsadmin=True"
+            Start-Process -FilePath $edgeUpdater -ArgumentList $args -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
+        } catch {
+            Log "[!] Errore avvio updater nativo: $($_.Exception.Message)"
+        }
+
+        for ($i = 0; $i -lt 30; $i++) {
+            if (Test-Cancel) { return }
+            Start-Sleep -Seconds 1
+            Pump-UI
+            if (& $checkUpdated $verInstalled $targetVer) {
+                $updated = $true
+                break
+            }
+        }
+        if ($updated) {
+            $verAfter = & $getEdgeVersion
+            Log "[OK] Aggiornato con updater nativo: $verInstalled → $verAfter"
+        } else {
+            Log "[i] Updater nativo non ha completato l'aggiornamento."
+        }
+    } else {
+        Log "[!] MicrosoftEdgeUpdate.exe non trovato."
+    }
+
+    # 4. Tentativo 2: winget
+    if (-not $updated) {
+        Log "[2/3] Tentativo con winget..."
+        Flush-LogBuffer; Pump-UI
+
+        if (Test-WingetAvailable) {
+            $wgArgs = "upgrade --id Microsoft.Edge -e --accept-package-agreements --accept-source-agreements --force --silent"
+            if (Get-Command Run-ProcessRealtime -ErrorAction SilentlyContinue) {
+                Run-ProcessRealtime "winget" $wgArgs "Winget Edge Upgrade" 20 60
+            } else {
+                $p = Start-Process -FilePath "winget" -ArgumentList $wgArgs -NoNewWindow -PassThru -Wait
+                Log "[i] winget uscito con codice: $($p.ExitCode)"
+            }
+            Start-Sleep -Seconds 3
+
+            if (& $checkUpdated $verInstalled $targetVer) {
+                $updated = $true
+                $verAfter = & $getEdgeVersion
+                Log "[OK] Aggiornato con winget: $verInstalled → $verAfter"
+            } else {
+                Log "[i] winget non ha modificato la versione."
+            }
+        } else {
+            Log "[!] winget non disponibile."
+        }
+    }
+
+    # 5. Tentativo 3: MSI Enterprise ufficiale
+    if (-not $updated) {
+        Log "[3/3] Forzatura tramite MSI Enterprise Microsoft..."
+        Flush-LogBuffer; Pump-UI
+
+        try {
+            if (-not $latestMsiUrl) {
+                $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { "arm64" } else { "x64" }
+                $api = Invoke-RestMethod -Uri "https://edgeupdates.microsoft.com/api/products?view=enterprise" -TimeoutSec 30
+                $stable = $api | Where-Object { $_.Product -eq "Stable" } | Select-Object -First 1
+                $release = $stable.Releases | Where-Object { $_.Platform -eq "Windows" -and $_.Architecture -eq $arch } | Select-Object -First 1
+                $artifact = $release.Artifacts | Where-Object { $_.ArtifactName -eq "msi" } | Select-Object -First 1
+                $latestMsiUrl = $artifact.Location
+            }
+
+            if (-not $latestMsiUrl) { throw "URL MSI non disponibile." }
+
+            $msiPath = Join-Path $env:TEMP "MicrosoftEdgeEnterprise.msi"
+            $msiLog  = Join-Path $env:TEMP "MicrosoftEdgeEnterprise_install.log"
+
+            Log "[...] Download MSI Edge..."
+            Flush-LogBuffer; Pump-UI
+            Invoke-WebRequest -Uri $latestMsiUrl -OutFile $msiPath -UseBasicParsing -TimeoutSec 300
+
+            Log "[...] Installazione MSI silenziosa..."
+            Flush-LogBuffer; Pump-UI
+            $msiProc = Start-Process -FilePath "msiexec.exe" `
+                -ArgumentList "/i `"$msiPath`" /qn /norestart /L*v `"$msiLog`"" `
+                -PassThru -Wait
+            Log "[i] msiexec codice uscita: $($msiProc.ExitCode)"
+            Start-Sleep -Seconds 3
+
+            if (& $checkUpdated $verInstalled $targetVer) {
+                $updated = $true
+                $verAfter = & $getEdgeVersion
+                Log "[OK] Aggiornato tramite MSI: $verInstalled → $verAfter"
+            } else {
+                Log "[!] MSI eseguito ma versione non aggiornata."
+            }
+
+            Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
+        } catch {
+            Log "[X] Errore fase MSI: $($_.Exception.Message)"
+        }
+    }
+
+    # 6. Esito finale
+    Log ""
+    if ($updated) {
+        Log "[OK] Edge aggiornato con successo: $verInstalled → $verAfter"
+        Update-Status "[OK] Edge aggiornato" $successColor
+    } else {
+        Log "[!] Impossibile aggiornare Edge. Versione attuale: $(& $getEdgeVersion)"
+        Update-Status "[!] Edge non aggiornato" $warningColor
+    }
+
     Log "==============================================================================================="
     Log ""
-    Update-Status "[OK] Edge" $successColor
+    Update-Progress 100
     Flush-LogBuffer; Pump-UI
 }
-
 
 # ================================================================
 # Helper: esecuzione asincrona del comando 'store'
