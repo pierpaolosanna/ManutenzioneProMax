@@ -1,4 +1,4 @@
-# ⚡ Manutenzione PRO MAX v3.1.2
+# ⚡ Manutenzione PRO MAX v3.1.3
 
 ## 👨‍💻 Autore e Manutentore
 Questo progetto è creato e mantenuto da **Pierpaolo Sanna**.
