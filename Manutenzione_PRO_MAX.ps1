@@ -1,5 +1,5 @@
 # ============================================================
-# MANUTENZIONE PRO MAX v3.1.2 - ARCHITETTURA MODULARE
+# MANUTENZIONE PRO MAX v3.1.3 - ARCHITETTURA MODULARE
 # ============================================================
 # Auto-install PS7 + Rilancio (silenzioso)
 if ($PSVersionTable.PSVersion.Major -lt 7) {
